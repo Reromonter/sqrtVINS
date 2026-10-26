@@ -131,6 +131,8 @@ if (BUILD_TESTING)
     target_link_libraries(test_image_preprocess ov_srvins_lib ${thirdparty_libraries})
     ament_add_gtest(test_sun_sensor_update test/test_sun_sensor_update.cpp)
     target_link_libraries(test_sun_sensor_update ov_srvins_lib ${thirdparty_libraries})
+    ament_add_gtest(test_impact_robustness test/test_impact_robustness.cpp)
+    target_link_libraries(test_impact_robustness ov_srvins_lib ${thirdparty_libraries})
 endif ()
 
 # Install launch and config directories
