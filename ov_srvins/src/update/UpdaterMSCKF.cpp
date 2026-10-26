@@ -389,8 +389,12 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state,
       it2++;
     }
 
-    if (!defer)
+    if (!defer) {
+      if (pass == 1)
+        PRINT_INFO(YELLOW "[MSCKF]: re-gated: %d of %d features pass now\n"
+                   RESET, n_tested - n_failed, n_tested);
       break;
+    }
     if (n_tested >= lockout_min_feats_ &&
         n_failed > lockout_fraction_ * n_tested) {
       PRINT_INFO(YELLOW "[MSCKF]: %d of %d features failed the gate together "
