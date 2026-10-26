@@ -298,6 +298,28 @@ void StateHelper::inflate_global_yaw(std::shared_ptr<State> state,
                   .triangularView<Eigen::Upper>();
 }
 
+void StateHelper::inflate_current_pose(std::shared_ptr<State> state,
+                                       DataType sigma_rot, DataType sigma_pos,
+                                       DataType sigma_vel) {
+  MatX U_new = MatX::Zero(9 + state->U_.rows(), state->U_.cols());
+  U_new.bottomRows(state->U_.rows()) = state->U_;
+  const Mat3 I = Mat3::Identity();
+  U_new.block(0, state->imu->q()->id(), 3, 3) = sigma_rot * I;
+  U_new.block(3, state->imu->p()->id(), 3, 3) = sigma_pos * I;
+  U_new.block(6, state->imu->v()->id(), 3, 3) = sigma_vel * I;
+  // the clone at the current time is the same pose: same rows
+  auto clone = state->clones_IMU.find(state->timestamp);
+  if (clone != state->clones_IMU.end()) {
+    U_new.block(0, clone->second->q()->id(), 3, 3) = sigma_rot * I;
+    U_new.block(3, clone->second->p()->id(), 3, 3) = sigma_pos * I;
+  }
+  efficient_QR(U_new);
+  // U_ is square during the update; keep any other shape intact (a QR of a
+  // matrix with fewer rows than columns has no more rows to give)
+  const int keep = std::min((int)U_new.rows(), (int)state->U_.cols());
+  state->U_ = U_new.topRows(keep).triangularView<Eigen::Upper>();
+}
+
 void StateHelper::update_llt(std::shared_ptr<State> state, bool is_iterative) {
   // Skip if no update is required
   if (state->R_sqrt_inv_H_UT_.rows() == 0)

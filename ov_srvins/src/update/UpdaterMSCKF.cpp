@@ -180,199 +180,233 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state,
   }
   rT2 = boost::posix_time::microsec_clock::local_time();
 
-  // 4. Compute linear system for each feature, nullspace project, and reject
-  auto it2 = feature_vec.begin();
-  while (it2 != feature_vec.end()) {
-    // Convert our feature into our current format
-    UpdaterHelper::UpdaterHelperFeature feat;
-    feat.featid = (*it2)->featid;
-    feat.uvs = (*it2)->uvs;
-    feat.uvs_norm = (*it2)->uvs_norm;
-    feat.timestamps = (*it2)->timestamps;
-    feat.feat_representation = state->options.feat_rep_msckf;
+  // 4. Compute linear system for each feature, nullspace project, and reject.
+  // With the lock-out guard on (set_lockout_guard), the first pass only
+  // collects the accepted factors: if most features fail the gate together,
+  // the current pose is inflated and all of them are gated once more.
+  const bool guard = !is_iterative && require_HUT && lockout_fraction_ > 0;
+  const std::vector<std::shared_ptr<Feature>> candidates = feature_vec;
+  for (int pass = 0; pass < (guard ? 2 : 1); pass++) {
+    const bool defer = guard && pass == 0;
+    std::vector<std::pair<MatX, VecX>> pending;
+    int n_tested = 0, n_failed = 0;
+    auto it2 = feature_vec.begin();
+    while (it2 != feature_vec.end()) {
+      // Convert our feature into our current format
+      UpdaterHelper::UpdaterHelperFeature feat;
+      feat.featid = (*it2)->featid;
+      feat.uvs = (*it2)->uvs;
+      feat.uvs_norm = (*it2)->uvs_norm;
+      feat.timestamps = (*it2)->timestamps;
+      feat.feat_representation = state->options.feat_rep_msckf;
 
-    // Save the position and its fej value
-    auto it_feat_msckf = state->features_MSCKF.find(feat.featid);
-    bool is_feat_in_state = (it_feat_msckf != state->features_MSCKF.end());
+      // Save the position and its fej value
+      auto it_feat_msckf = state->features_MSCKF.find(feat.featid);
+      bool is_feat_in_state = (it_feat_msckf != state->features_MSCKF.end());
 
-    if (LandmarkRepresentation::is_relative_representation(
-            feat.feat_representation)) {
-      feat.anchor_cam_id = (*it2)->anchor_cam_id;
-      feat.anchor_clone_timestamp = (*it2)->anchor_clone_timestamp;
-      feat.p_FinA = is_feat_in_state ? it_feat_msckf->second->get_xyz(false)
-                                     : (*it2)->p_FinA;
-      feat.p_FinA_fej = is_feat_in_state ? it_feat_msckf->second->get_xyz(true)
-                                         : (*it2)->p_FinA;
-    } else {
-      feat.p_FinG = is_feat_in_state ? it_feat_msckf->second->get_xyz(false)
-                                     : (*it2)->p_FinG;
-      feat.p_FinG_fej = is_feat_in_state ? it_feat_msckf->second->get_xyz(true)
-                                         : (*it2)->p_FinG;
+      if (LandmarkRepresentation::is_relative_representation(
+              feat.feat_representation)) {
+        feat.anchor_cam_id = (*it2)->anchor_cam_id;
+        feat.anchor_clone_timestamp = (*it2)->anchor_clone_timestamp;
+        feat.p_FinA = is_feat_in_state ? it_feat_msckf->second->get_xyz(false)
+                                       : (*it2)->p_FinA;
+        feat.p_FinA_fej = is_feat_in_state ? it_feat_msckf->second->get_xyz(true)
+                                           : (*it2)->p_FinA;
+      } else {
+        feat.p_FinG = is_feat_in_state ? it_feat_msckf->second->get_xyz(false)
+                                       : (*it2)->p_FinG;
+        feat.p_FinG_fej = is_feat_in_state ? it_feat_msckf->second->get_xyz(true)
+                                           : (*it2)->p_FinG;
+      }
+
+      // Our return values (feature jacobian, state jacobian, residual, and order
+      // of state jacobian)
+      MatX H_f;
+      MatX H_x;
+      VecX res;
+      std::vector<std::shared_ptr<Type>> Hx_order;
+
+      // Get the Jacobian for this feature
+      bool get_jacobian_success = UpdaterHelper::get_feature_jacobian_full(
+          state, feat, H_f, H_x, res, Hx_order);
+      if (state->init_options.residual_debug) {
+        std::cout << "id: " << feat.featid
+                  << ", anchortime: " << std::setprecision(16)
+                  << feat.anchor_clone_timestamp << std::setprecision(3)
+                  << ", feat: " << feat.p_FinA.transpose()
+                  << ", residual: " << res.transpose() << std::endl;
+      }
+
+      // Skip this feature if we fail to get the jacobian, these will be the
+      // *screw-up features*
+      if (!get_jacobian_success) {
+        state->erase_feat((*it2)->featid);
+        it2 = feature_vec.erase(it2);
+        continue;
+      }
+
+      // Check residuals in the first iteration for iterative update
+      if (is_iterative && state->features_MSCKF.find(feat.featid) ==
+                              state->features_MSCKF.end()) {
+        bool is_bad = false;
+
+        for (int i = 0; i < res.rows(); i += 2) {
+          if (res.middleRows<2>(i).norm() > state->init_options.init_max_reproj) {
+            (*it2)->to_delete = true;
+            it2 = feature_vec.erase(it2);
+            is_bad = true;
+            break;
+          }
+        }
+
+        if (is_bad)
+          continue;
+      }
+
+      // Add Huber Loss
+      if (is_iterative) {
+        for (int i = 0; i < res.rows(); i += 2) {
+          DataType loss = res.middleRows<2>(i).norm();
+          if (loss > state->init_options.init_ba_huber_th) {
+            double ratio = sqrt(state->init_options.init_ba_huber_th / loss);
+            res.middleRows<2>(i) *= ratio;
+            H_x.middleRows<2>(i) *= ratio;
+            H_f.middleRows<2>(i) *= ratio;
+          }
+        }
+      }
+
+      // Nullspace project
+      MatX H_x1, H_x2, H_f1, HUT;
+      VecX res1, res2;
+      const int feat_size = H_f.cols();
+
+      reverse_mat(H_x);
+      efficient_QR(H_x, res, H_f);
+      reverse_mat(H_x);
+      if (is_iterative) {
+        H_x1 = H_x.topRows(feat_size);
+        H_f1 = H_f.topRows(feat_size);
+        res1 = res.head(feat_size);
+      }
+
+      H_x2 = H_x.bottomRows(H_x.rows() - feat_size);
+      res2 = res.tail(res.rows() - feat_size);
+
+      if (require_HUT) {
+        MatX U_dense, U_tri;
+        StateHelper::get_marginal_U_block(state, Hx_order, U_dense, U_tri);
+        HUT = MatX::Zero(H_x2.rows(), U_dense.rows() + U_tri.rows());
+
+        HUT.leftCols(U_dense.rows()).noalias() = H_x2 * U_dense.transpose();
+        HUT.rightCols(U_tri.rows()).noalias() =
+            H_x2 * U_tri.transpose().triangularView<Eigen::Lower>();
+
+        // Perform Chi2 if not in iterative mode
+        // Cholesky here is more efficient than QR
+        if (!is_iterative) {
+          MatX S = HUT * HUT.transpose();
+          S.diagonal() += options_.sigma_pix_sq * VecX::Ones(S.rows());
+          DataType chi2 = res2.dot(S.llt().solve(res2));
+
+          // Get our threshold (we precompute up to 500 but handle the case that
+          // it is more)
+          DataType chi2_check;
+          if (res.rows() < 500) {
+            chi2_check = chi_squared_table_[res.rows()];
+          } else {
+            boost::math::chi_squared chi_squared_dist(res.rows());
+            chi2_check = boost::math::quantile(chi_squared_dist, 0.95);
+            PRINT_WARNING(YELLOW
+                          "chi2_check over the residual limit - %d\n" RESET,
+                          (int)res.rows());
+          }
+
+          // Check if we should delete or not
+          n_tested++;
+          if (chi2 > options_.chi2_multipler * chi2_check && do_clean) {
+            n_failed++;
+            (*it2)->to_delete = true;
+            it2 = feature_vec.erase(it2);
+            continue;
+          }
+        }
+
+        VecX RHTr = VecX::Zero(state->get_state_size());
+        VecX RHTr_small = H_x2.transpose() * res2 * options_.sigma_pix_sq_inv;
+        int local_id = 0;
+        for (const auto &var : Hx_order) {
+          RHTr.middleRows(var->id(), var->size()) =
+              RHTr_small.middleRows(local_id, var->size());
+          local_id += var->size();
+        }
+        HUT *= options_.sigma_pix_inv;
+        if (defer)
+          pending.emplace_back(HUT, RHTr); // decided after all are gated
+        else
+          state->store_update_factor(HUT,
+                                     RHTr); // store the factored version
+      }
+
+      if (is_iterative) {
+        // Store Jaocbians for iterative update
+        H_x2 *= options_.sigma_pix_inv;
+        res2 *= options_.sigma_pix_inv;
+        state->store_update_jacobians(H_x2, res2,
+                                      Hx_order); // store the whiten versin
+
+        // Insert MSCKF feature
+        // Create landmarks
+        auto it_feat = state->features_MSCKF.find(feat.featid);
+        if (it_feat == state->features_MSCKF.end()) {
+          int landmark_size = 3;
+          auto landmark = std::make_shared<LandmarkMsckf>(landmark_size);
+          landmark->featid = feat.featid;
+          landmark->feat_representation = feat.feat_representation;
+          landmark->unique_camera_id = (*it2)->anchor_cam_id;
+          if (LandmarkRepresentation::is_relative_representation(
+                  feat.feat_representation)) {
+            landmark->anchor_cam_id = feat.anchor_cam_id;
+            landmark->anchor_clone_timestamp = feat.anchor_clone_timestamp;
+            landmark->set_from_xyz(feat.p_FinA, false);
+            landmark->set_from_xyz(feat.p_FinA_fej, true);
+          } else {
+            landmark->set_from_xyz(feat.p_FinG, false);
+            landmark->set_from_xyz(feat.p_FinG_fej, true);
+          }
+          state->features_MSCKF.insert({feat.featid, landmark});
+          it_feat = state->features_MSCKF.find(feat.featid);
+        }
+
+        // Store Msckf jacobians
+        H_f1 *= options_.sigma_pix_inv;
+        H_x1 *= options_.sigma_pix_inv;
+        res1 *= options_.sigma_pix_inv;
+        it_feat->second->store_msckf_jacobians(
+            H_f1, H_x1, res1,
+            Hx_order); // store the whiten version
+      }
+      it2++;
     }
 
-    // Our return values (feature jacobian, state jacobian, residual, and order
-    // of state jacobian)
-    MatX H_f;
-    MatX H_x;
-    VecX res;
-    std::vector<std::shared_ptr<Type>> Hx_order;
-
-    // Get the Jacobian for this feature
-    bool get_jacobian_success = UpdaterHelper::get_feature_jacobian_full(
-        state, feat, H_f, H_x, res, Hx_order);
-    if (state->init_options.residual_debug) {
-      std::cout << "id: " << feat.featid
-                << ", anchortime: " << std::setprecision(16)
-                << feat.anchor_clone_timestamp << std::setprecision(3)
-                << ", feat: " << feat.p_FinA.transpose()
-                << ", residual: " << res.transpose() << std::endl;
-    }
-
-    // Skip this feature if we fail to get the jacobian, these will be the
-    // *screw-up features*
-    if (!get_jacobian_success) {
-      state->erase_feat((*it2)->featid);
-      it2 = feature_vec.erase(it2);
+    if (!defer)
+      break;
+    if (n_tested >= lockout_min_feats_ &&
+        n_failed > lockout_fraction_ * n_tested) {
+      PRINT_INFO(YELLOW "[MSCKF]: %d of %d features failed the gate together "
+                        "- inflating the current pose and gating them "
+                        "again\n" RESET,
+                 n_failed, n_tested);
+      StateHelper::inflate_current_pose(state, lockout_sigma_rot_,
+                                        lockout_sigma_pos_, lockout_sigma_vel_);
+      feature_vec = candidates;
+      for (auto &f : feature_vec)
+        f->to_delete = false;
       continue;
     }
-
-    // Check residuals in the first iteration for iterative update
-    if (is_iterative && state->features_MSCKF.find(feat.featid) ==
-                            state->features_MSCKF.end()) {
-      bool is_bad = false;
-
-      for (int i = 0; i < res.rows(); i += 2) {
-        if (res.middleRows<2>(i).norm() > state->init_options.init_max_reproj) {
-          (*it2)->to_delete = true;
-          it2 = feature_vec.erase(it2);
-          is_bad = true;
-          break;
-        }
-      }
-
-      if (is_bad)
-        continue;
-    }
-
-    // Add Huber Loss
-    if (is_iterative) {
-      for (int i = 0; i < res.rows(); i += 2) {
-        DataType loss = res.middleRows<2>(i).norm();
-        if (loss > state->init_options.init_ba_huber_th) {
-          double ratio = sqrt(state->init_options.init_ba_huber_th / loss);
-          res.middleRows<2>(i) *= ratio;
-          H_x.middleRows<2>(i) *= ratio;
-          H_f.middleRows<2>(i) *= ratio;
-        }
-      }
-    }
-
-    // Nullspace project
-    MatX H_x1, H_x2, H_f1, HUT;
-    VecX res1, res2;
-    const int feat_size = H_f.cols();
-
-    reverse_mat(H_x);
-    efficient_QR(H_x, res, H_f);
-    reverse_mat(H_x);
-    if (is_iterative) {
-      H_x1 = H_x.topRows(feat_size);
-      H_f1 = H_f.topRows(feat_size);
-      res1 = res.head(feat_size);
-    }
-
-    H_x2 = H_x.bottomRows(H_x.rows() - feat_size);
-    res2 = res.tail(res.rows() - feat_size);
-
-    if (require_HUT) {
-      MatX U_dense, U_tri;
-      StateHelper::get_marginal_U_block(state, Hx_order, U_dense, U_tri);
-      HUT = MatX::Zero(H_x2.rows(), U_dense.rows() + U_tri.rows());
-
-      HUT.leftCols(U_dense.rows()).noalias() = H_x2 * U_dense.transpose();
-      HUT.rightCols(U_tri.rows()).noalias() =
-          H_x2 * U_tri.transpose().triangularView<Eigen::Lower>();
-
-      // Perform Chi2 if not in iterative mode
-      // Cholesky here is more efficient than QR
-      if (!is_iterative) {
-        MatX S = HUT * HUT.transpose();
-        S.diagonal() += options_.sigma_pix_sq * VecX::Ones(S.rows());
-        DataType chi2 = res2.dot(S.llt().solve(res2));
-
-        // Get our threshold (we precompute up to 500 but handle the case that
-        // it is more)
-        DataType chi2_check;
-        if (res.rows() < 500) {
-          chi2_check = chi_squared_table_[res.rows()];
-        } else {
-          boost::math::chi_squared chi_squared_dist(res.rows());
-          chi2_check = boost::math::quantile(chi_squared_dist, 0.95);
-          PRINT_WARNING(YELLOW
-                        "chi2_check over the residual limit - %d\n" RESET,
-                        (int)res.rows());
-        }
-
-        // Check if we should delete or not
-        if (chi2 > options_.chi2_multipler * chi2_check && do_clean) {
-          (*it2)->to_delete = true;
-          it2 = feature_vec.erase(it2);
-          continue;
-        }
-      }
-
-      VecX RHTr = VecX::Zero(state->get_state_size());
-      VecX RHTr_small = H_x2.transpose() * res2 * options_.sigma_pix_sq_inv;
-      int local_id = 0;
-      for (const auto &var : Hx_order) {
-        RHTr.middleRows(var->id(), var->size()) =
-            RHTr_small.middleRows(local_id, var->size());
-        local_id += var->size();
-      }
-      HUT *= options_.sigma_pix_inv;
-      state->store_update_factor(HUT,
-                                 RHTr); // store the factored version
-    }
-
-    if (is_iterative) {
-      // Store Jaocbians for iterative update
-      H_x2 *= options_.sigma_pix_inv;
-      res2 *= options_.sigma_pix_inv;
-      state->store_update_jacobians(H_x2, res2,
-                                    Hx_order); // store the whiten versin
-
-      // Insert MSCKF feature
-      // Create landmarks
-      auto it_feat = state->features_MSCKF.find(feat.featid);
-      if (it_feat == state->features_MSCKF.end()) {
-        int landmark_size = 3;
-        auto landmark = std::make_shared<LandmarkMsckf>(landmark_size);
-        landmark->featid = feat.featid;
-        landmark->feat_representation = feat.feat_representation;
-        landmark->unique_camera_id = (*it2)->anchor_cam_id;
-        if (LandmarkRepresentation::is_relative_representation(
-                feat.feat_representation)) {
-          landmark->anchor_cam_id = feat.anchor_cam_id;
-          landmark->anchor_clone_timestamp = feat.anchor_clone_timestamp;
-          landmark->set_from_xyz(feat.p_FinA, false);
-          landmark->set_from_xyz(feat.p_FinA_fej, true);
-        } else {
-          landmark->set_from_xyz(feat.p_FinG, false);
-          landmark->set_from_xyz(feat.p_FinG_fej, true);
-        }
-        state->features_MSCKF.insert({feat.featid, landmark});
-        it_feat = state->features_MSCKF.find(feat.featid);
-      }
-
-      // Store Msckf jacobians
-      H_f1 *= options_.sigma_pix_inv;
-      H_x1 *= options_.sigma_pix_inv;
-      res1 *= options_.sigma_pix_inv;
-      it_feat->second->store_msckf_jacobians(
-          H_f1, H_x1, res1,
-          Hx_order); // store the whiten version
-    }
-    it2++;
+    for (const auto &f : pending)
+      state->store_update_factor(f.first, f.second);
+    break;
   }
 
   // We have appended all features to our Hx_big, res_big

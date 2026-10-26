@@ -169,6 +169,30 @@ VioManager::VioManager(VioManagerOptions &params_)
   updaterSLAM = std::make_shared<UpdaterSLAM>(
       params.slam_options, params.aruco_options, params.featinit_options);
 
+  // Robustness against the IMU spikes of a hard-stepping legged robot
+  if (params.imu_impact_threshold > 0) {
+    propagator->set_impact_noise(params.imu_impact_threshold,
+                                 params.imu_impact_noise_multiplier,
+                                 params.imu_impact_hold_s);
+    PRINT_INFO("[PROP]: impact noise on: | |a| - g | > %.1f m/s^2 -> IMU "
+               "noise x%.1f for %.3f s\n",
+               params.imu_impact_threshold, params.imu_impact_noise_multiplier,
+               params.imu_impact_hold_s);
+  }
+  if (params.msckf_lockout_fraction > 0) {
+    updaterMSCKF->set_lockout_guard(
+        params.msckf_lockout_fraction, params.msckf_lockout_min_feats,
+        params.msckf_lockout_sigma_rot_deg * M_PI / 180.0,
+        params.msckf_lockout_sigma_pos, params.msckf_lockout_sigma_vel);
+    PRINT_INFO("[MSCKF]: lock-out guard on: > %.0f%% of >= %d features "
+               "failing -> inflate pose %.2f deg / %.3f m / %.3f m/s and "
+               "re-gate\n",
+               100.0 * params.msckf_lockout_fraction,
+               params.msckf_lockout_min_feats,
+               params.msckf_lockout_sigma_rot_deg,
+               params.msckf_lockout_sigma_pos, params.msckf_lockout_sigma_vel);
+  }
+
   // Our state initialize
   initializer = std::make_shared<ov_srvins::InertialInitializer>(
       params.init_options, trackFEATS->get_feature_database(), propagator,

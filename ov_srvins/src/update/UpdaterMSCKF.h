@@ -86,6 +86,26 @@ public:
    */
   void update_features(std::shared_ptr<State> state);
 
+  /**
+   * @brief Guard against dropping good features after a bad propagation.
+   *
+   * When at least @p min_feats features are tested and more than @p fraction
+   * of them fail the chi2 gate together, the likelier explanation is a state
+   * that is wrong and overconfident (e.g. after the IMU spikes of a foot
+   * impact), not that most features turned bad at once. Instead of deleting
+   * them, the current pose and velocity get extra uncertainty
+   * (StateHelper::inflate_current_pose) and the features are gated again.
+   * Once per update. @p fraction <= 0 disables it.
+   */
+  void set_lockout_guard(DataType fraction, int min_feats, DataType sigma_rot,
+                         DataType sigma_pos, DataType sigma_vel) {
+    lockout_fraction_ = fraction;
+    lockout_min_feats_ = min_feats;
+    lockout_sigma_rot_ = sigma_rot;
+    lockout_sigma_pos_ = sigma_pos;
+    lockout_sigma_vel_ = sigma_vel;
+  }
+
 protected:
   /// Options used during update
   UpdaterOptions options_;
@@ -95,6 +115,13 @@ protected:
 
   /// Chi squared 95th percentile table (lookup would be size of residual)
   std::map<int, DataType> chi_squared_table_;
+
+  /// Lock-out guard, see set_lockout_guard
+  DataType lockout_fraction_ = 0.0;
+  int lockout_min_feats_ = 10;
+  DataType lockout_sigma_rot_ = 0.0;
+  DataType lockout_sigma_pos_ = 0.0;
+  DataType lockout_sigma_vel_ = 0.0;
 };
 
 } // namespace ov_srvins

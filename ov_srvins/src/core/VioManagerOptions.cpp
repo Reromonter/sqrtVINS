@@ -96,6 +96,20 @@ void VioManagerOptions::print_and_load_estimator(
     parser->parse_config("up_sun_max_residual_deg", sun_max_residual_deg,
                          false);
     parser->parse_config("up_sun_recover_after_s", sun_recover_after_s, false);
+    parser->parse_config("imu_impact_threshold", imu_impact_threshold, false);
+    parser->parse_config("imu_impact_noise_multiplier",
+                         imu_impact_noise_multiplier, false);
+    parser->parse_config("imu_impact_hold_s", imu_impact_hold_s, false);
+    parser->parse_config("up_msckf_lockout_fraction", msckf_lockout_fraction,
+                         false);
+    parser->parse_config("up_msckf_lockout_min_feats", msckf_lockout_min_feats,
+                         false);
+    parser->parse_config("up_msckf_lockout_sigma_rot_deg",
+                         msckf_lockout_sigma_rot_deg, false);
+    parser->parse_config("up_msckf_lockout_sigma_pos", msckf_lockout_sigma_pos,
+                         false);
+    parser->parse_config("up_msckf_lockout_sigma_vel", msckf_lockout_sigma_vel,
+                         false);
     parser->parse_config("record_timing_information",
                          record_timing_information);
     parser->parse_config("record_timing_filepath", record_timing_filepath);
@@ -124,6 +138,14 @@ void VioManagerOptions::print_and_load_estimator(
   PRINT_DEBUG("  - up_sun_robust: %d\n", sun_robust);
   PRINT_DEBUG("  - up_sun_max_residual_deg: %.2f\n", sun_max_residual_deg);
   PRINT_DEBUG("  - up_sun_recover_after_s: %.2f\n", sun_recover_after_s);
+  PRINT_DEBUG("  - imu_impact_threshold: %.2f (x%.1f, hold %.3f s)\n",
+              imu_impact_threshold, imu_impact_noise_multiplier,
+              imu_impact_hold_s);
+  PRINT_DEBUG("  - up_msckf_lockout_fraction: %.2f (min %d feats, %.2f deg, "
+              "%.3f m, %.3f m/s)\n",
+              msckf_lockout_fraction, msckf_lockout_min_feats,
+              msckf_lockout_sigma_rot_deg, msckf_lockout_sigma_pos,
+              msckf_lockout_sigma_vel);
   PRINT_DEBUG("  - record timing?: %d\n", (int)record_timing_information);
   PRINT_DEBUG("  - record timing filepath: %s\n",
               record_timing_filepath.c_str());

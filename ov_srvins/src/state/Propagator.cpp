@@ -62,6 +62,32 @@ void Propagator::feed_imu(const ov_core::ImuData &message, double oldest_time) {
   clean_old_imu_measurements(oldest_time);
 }
 
+DataType Propagator::impact_noise_scale(const ov_core::ImuData &data_minus,
+                                        const ov_core::ImuData &data_plus) {
+  if (impact_threshold_ <= 0)
+    return 1.0;
+  const DataType g = gravity_.norm();
+  if (std::abs(data_minus.am.norm() - g) > impact_threshold_ ||
+      std::abs(data_plus.am.norm() - g) > impact_threshold_)
+    last_impact_time_ = data_plus.timestamp;
+  const bool impact = last_impact_time_ >= 0 &&
+                      data_plus.timestamp - last_impact_time_ <= impact_hold_s_;
+
+  n_intervals_++;
+  n_impact_intervals_ += impact;
+  if (impact_stats_since_ < 0)
+    impact_stats_since_ = data_plus.timestamp;
+  if (data_plus.timestamp - impact_stats_since_ >= 10.0) {
+    PRINT_INFO(CYAN "[PROP]: impact noise x%.0f on %d of %d IMU intervals in "
+                    "the last %.0f s\n" RESET,
+               impact_multiplier_, n_impact_intervals_, n_intervals_,
+               data_plus.timestamp - impact_stats_since_);
+    impact_stats_since_ = data_plus.timestamp;
+    n_intervals_ = n_impact_intervals_ = 0;
+  }
+  return impact ? impact_multiplier_ * impact_multiplier_ : (DataType)1.0;
+}
+
 bool Propagator::mean_gyro(double t0, double t1, Vec3 &w_mean) {
   std::lock_guard<std::mutex> lck(imu_data_mtx_);
   if (imu_data_.empty() || imu_data_.front().timestamp > t0 ||
@@ -232,6 +258,9 @@ void Propagator::predict_and_compute(std::shared_ptr<State> state,
   double dt = data_plus.timestamp - data_minus.timestamp;
   // assert(data_plus.timestamp>data_minus.timestamp);
 
+  // White-noise variance scale: > 1 around foot impacts (set_impact_noise)
+  const DataType noise_scale = impact_noise_scale(data_minus, data_plus);
+
   // Corrected imu measurements
   Eigen::Matrix<DataType, 3, 1> w_hat = data_minus.wm - state->imu->bias_g();
   Eigen::Matrix<DataType, 3, 1> a_hat = data_minus.am - state->imu->bias_a();
@@ -291,10 +320,12 @@ void Propagator::predict_and_compute(std::shared_ptr<State> state,
     Qd.block(0, 0, 3, 3).noalias() = dR * Jr_so3(-w_hat * dt);
     Qd.block(0, 0, 3, 3) =
         Qd.block(0, 0, 3, 3) * Qd.block(0, 0, 3, 3).transpose();
-    Qd.block(0, 0, 3, 3) *= noises_.sigma_w_2 * dt;
-    Qd.block(3, 3, 3, 3) *= (0.25 * noises_.sigma_a_2 * pow(dt, 3));
-    Qd.block(3, 6, 3, 3) *= (0.5 * noises_.sigma_a_2 * pow(dt, 2));
-    Qd.block(6, 6, 3, 3) *= (noises_.sigma_a_2 * dt);
+    Qd.block(0, 0, 3, 3) *= noise_scale * noises_.sigma_w_2 * dt;
+    Qd.block(3, 3, 3, 3) *=
+        (0.25 * noise_scale * noises_.sigma_a_2 * pow(dt, 3));
+    Qd.block(3, 6, 3, 3) *=
+        (0.5 * noise_scale * noises_.sigma_a_2 * pow(dt, 2));
+    Qd.block(6, 6, 3, 3) *= (noise_scale * noises_.sigma_a_2 * dt);
     Qd.block(9, 9, 3, 3) *= (noises_.sigma_wb_2 * dt);
     Qd.block(12, 12, 3, 3) *= (noises_.sigma_ab_2 * dt);
   } else {
@@ -322,10 +353,12 @@ void Propagator::predict_and_compute(std::shared_ptr<State> state,
     Qd.block(0, 0, 3, 3).noalias() = exp_so3(-w_hat * dt) * Jr_so3(-w_hat * dt);
     Qd.block(0, 0, 3, 3) =
         Qd.block(0, 0, 3, 3) * Qd.block(0, 0, 3, 3).transpose();
-    Qd.block(0, 0, 3, 3) *= noises_.sigma_w_2 * dt;
-    Qd.block(3, 3, 3, 3) *= (0.25 * noises_.sigma_a_2 * pow(dt, 3));
-    Qd.block(3, 6, 3, 3) *= (0.5 * noises_.sigma_a_2 * pow(dt, 2));
-    Qd.block(6, 6, 3, 3) *= (noises_.sigma_a_2 * dt);
+    Qd.block(0, 0, 3, 3) *= noise_scale * noises_.sigma_w_2 * dt;
+    Qd.block(3, 3, 3, 3) *=
+        (0.25 * noise_scale * noises_.sigma_a_2 * pow(dt, 3));
+    Qd.block(3, 6, 3, 3) *=
+        (0.5 * noise_scale * noises_.sigma_a_2 * pow(dt, 2));
+    Qd.block(6, 6, 3, 3) *= (noise_scale * noises_.sigma_a_2 * dt);
     Qd.block(9, 9, 3, 3) *= (noises_.sigma_wb_2 * dt);
     Qd.block(12, 12, 3, 3) *= (noises_.sigma_ab_2 * dt);
   }

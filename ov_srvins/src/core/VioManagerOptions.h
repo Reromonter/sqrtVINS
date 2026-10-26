@@ -206,6 +206,25 @@ struct VioManagerOptions {
   /// gate, to escape the lock-out (s, 0 = never)
   DataType sun_recover_after_s = 0.0;
 
+  // IMPACT ROBUSTNESS ======================
+
+  /// Inflate the IMU white noise by imu_impact_noise_multiplier (as a standard
+  /// deviation) on intervals where | |a_m| - g | exceeds this (m/s^2), and for
+  /// imu_impact_hold_s after; <= 0 disables (Propagator::set_impact_noise)
+  DataType imu_impact_threshold = 0.0;
+  DataType imu_impact_noise_multiplier = 10.0;
+  double imu_impact_hold_s = 0.03;
+
+  /// MSCKF lock-out guard: when at least up_msckf_lockout_min_feats features
+  /// are tested and more than this fraction fail the chi2 gate together,
+  /// inflate the current pose and gate them again instead of dropping them;
+  /// <= 0 disables (UpdaterMSCKF::set_lockout_guard)
+  DataType msckf_lockout_fraction = 0.0;
+  int msckf_lockout_min_feats = 10;
+  DataType msckf_lockout_sigma_rot_deg = 1.0;
+  DataType msckf_lockout_sigma_pos = 0.05;
+  DataType msckf_lockout_sigma_vel = 0.2;
+
   /// If we should record the timing performance to file
   bool record_timing_information = false;
 

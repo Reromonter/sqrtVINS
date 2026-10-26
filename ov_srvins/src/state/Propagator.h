@@ -133,6 +133,34 @@ public:
    */
   bool mean_gyro(double t0, double t1, Vec3 &w_mean);
 
+  /**
+   * @brief Inflate the IMU noise around foot impacts.
+   *
+   * A legged robot's IMU sees short acceleration spikes at every touchdown
+   * (tens of m/s^2 on a harsh gait). The white-noise model of a calm IMU
+   * leaves the propagated covariance far too small for them, so the next
+   * visual update finds its features "inconsistent" and drops them. With this
+   * on, every IMU interval whose accelerometer magnitude deviates from gravity
+   * by more than @p threshold (or that ends within @p hold_s of such a
+   * sample) propagates with the white noise of gyro and accelerometer scaled
+   * by @p multiplier (as a standard deviation). The bias random walks are
+   * untouched.
+   *
+   * @param threshold | |a_m| - g | that marks a spike (m/s^2, <= 0 disables)
+   * @param multiplier Noise scale during a spike (standard deviation)
+   * @param hold_s How long after the last spiking sample the scale is kept (s)
+   */
+  void set_impact_noise(DataType threshold, DataType multiplier,
+                        double hold_s) {
+    impact_threshold_ = threshold;
+    impact_multiplier_ = multiplier;
+    impact_hold_s_ = hold_s;
+  }
+
+  /// Noise variance scale for the interval [data_minus, data_plus] (1 = calm)
+  DataType impact_noise_scale(const ov_core::ImuData &data_minus,
+                              const ov_core::ImuData &data_plus);
+
 protected:
   /**
    * @brief Propagates the state forward using the imu data and computes the
@@ -238,6 +266,16 @@ protected:
 
   /// Gravity vector
   Vec3 gravity_;
+
+  /// Impact-aware IMU noise, see set_impact_noise
+  DataType impact_threshold_ = 0.0;
+  DataType impact_multiplier_ = 1.0;
+  double impact_hold_s_ = 0.0;
+  double last_impact_time_ = -1;
+
+  /// Periodic statistics of the impact noise (IMU time)
+  double impact_stats_since_ = -1;
+  int n_intervals_ = 0, n_impact_intervals_ = 0;
 };
 
 } // namespace ov_srvins

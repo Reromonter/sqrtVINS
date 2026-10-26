@@ -158,6 +158,23 @@ public:
                                  DataType sigma_rad);
 
   /**
+   * @brief Add uncertainty to the current pose and velocity
+   *
+   * Models an error picked up during the last propagation: the current IMU
+   * orientation and position move together with the clone taken at the same
+   * time (they are one pose), the velocity on its own. Older clones and
+   * landmarks do not move.
+   *
+   * @param state Pointer to state
+   * @param sigma_rot 1-sigma of the added orientation error (rad, per axis)
+   * @param sigma_pos 1-sigma of the added position error (m, per axis)
+   * @param sigma_vel 1-sigma of the added velocity error (m/s, per axis)
+   */
+  static void inflate_current_pose(std::shared_ptr<State> state,
+                                   DataType sigma_rot, DataType sigma_pos,
+                                   DataType sigma_vel);
+
+  /**
    * @brief Perform the SREKF update step using LLT
    * @param state Pointer to state
    * @param is_iterative If true, this is part of an iterative update
