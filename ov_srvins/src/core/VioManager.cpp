@@ -57,9 +57,20 @@
 #include "update/UpdaterZeroVelocity.h"
 #include "utils/ImagePreprocess.h"
 
+#include <chrono>
+
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_srvins;
+
+namespace {
+// Timing file columns, in VioManager::TimingStep order
+const char *const TIMING_COLUMNS[] = {
+    "tracking",     "zupt",         "vio_init",     "propagation",
+    "marg",         "leg_before",   "select_feats", "msckf_update",
+    "slam_update",  "slam_delayed", "state_init",   "qr",
+    "back_sub",     "sun",          "leg",          "cleanup"};
+} // namespace
 
 VioManager::VioManager(VioManagerOptions &params_)
     : thread_init_running(false), thread_init_success(false) {
@@ -120,13 +131,11 @@ VioManager::VioManager(VioManagerOptions &params_)
     of_statistics.open(params.record_timing_filepath,
                        std::ofstream::out | std::ofstream::app);
     // Write the header information into it
-
-    of_statistics
-        << "# timestamp (sec),tracking,propagation,marg,msckf update,";
-    if (state->options.max_slam_features > 0) {
-      of_statistics << "slam update,slam delayed,";
+    of_statistics << "# timestamp (sec)";
+    for (const char *column : TIMING_COLUMNS) {
+      of_statistics << "," << column;
     }
-    of_statistics << "state init,qr,back sub,re-tri,total" << std::endl;
+    of_statistics << ",total,stage,wall (sec)" << std::endl;
   }
 
   //===================================================================================
@@ -316,7 +325,7 @@ void VioManager::track_image_and_update(
     const ov_core::CameraData &message_const) {
 
   // Start timing
-  rT1 = boost::posix_time::microsec_clock::local_time();
+  start_timing();
 
   // Assert we have valid measurement data and ids
   assert(!message_const.sensor_ids.empty());
@@ -350,7 +359,7 @@ void VioManager::track_image_and_update(
   if (is_initialized_vio && trackARUCO != nullptr) {
     trackARUCO->feed_new_camera(message);
   }
-  rT2 = boost::posix_time::microsec_clock::local_time();
+  lap(TIME_TRACK);
 
   // Check if we should do zero-velocity, if so update the state with it
   // Note that in the case that we only use in the beginning initialization
@@ -370,23 +379,29 @@ void VioManager::track_image_and_update(
           message.timestamp + state->calib_dt_CAMtoIMU->value()(0) - 0.10);
       updaterZUPT->clean_old_imu_measurements(
           message.timestamp + state->calib_dt_CAMtoIMU->value()(0) - 0.10);
+      lap(TIME_ZUPT);
+      timing_stage = STAGE_ZUPT;
+      write_timing(message.timestamp);
       return;
     }
   }
+  lap(TIME_ZUPT);
 
   // If we do not have VIO initialization, then try to initialize
   // TODO: Or if we are trying to reset the system, then do that here!
   if (!is_initialized_vio) {
     is_initialized_vio = try_to_initialize(message);
+    lap(TIME_INIT);
     if (!is_initialized_vio) {
-      double time_track = (rT2 - rT1).total_microseconds() * 1e-6;
-      PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for tracking\n" RESET, time_track);
+      timing_stage = STAGE_INIT;
+      write_timing(message.timestamp);
       return;
     }
   }
 
   // Call on our propagate and update function
   do_feature_propagate_update(message);
+  write_timing(message.timestamp);
 }
 
 void VioManager::feed_measurement_simulation(
@@ -394,7 +409,7 @@ void VioManager::feed_measurement_simulation(
     const std::vector<std::vector<std::pair<size_t, Eigen::Vector2f>>> &feats) {
 
   // Start timing
-  rT1 = boost::posix_time::microsec_clock::local_time();
+  start_timing();
 
   // Check if we actually have a simulated tracker
   // If not, recreate and re-cast the tracker to our simulation tracker
@@ -423,7 +438,7 @@ void VioManager::feed_measurement_simulation(
 
   // Feed our simulation tracker
   trackSIM->feed_measurement_simulation(timestamp, camids, feats);
-  rT2 = boost::posix_time::microsec_clock::local_time();
+  lap(TIME_TRACK);
 
   // Check if we should do zero-velocity, if so update the state with it
   // Note that in the case that we only use in the beginning initialization
@@ -444,9 +459,13 @@ void VioManager::feed_measurement_simulation(
           timestamp + state->calib_dt_CAMtoIMU->value()(0) - 0.10);
       updaterZUPT->clean_old_imu_measurements(
           timestamp + state->calib_dt_CAMtoIMU->value()(0) - 0.10);
+      lap(TIME_ZUPT);
+      timing_stage = STAGE_ZUPT;
+      write_timing(timestamp);
       return;
     }
   }
+  lap(TIME_ZUPT);
 
   // If we do not have VIO initialization, then return an error
   if (!is_initialized_vio) {
@@ -469,6 +488,7 @@ void VioManager::feed_measurement_simulation(
     message.masks.push_back(cv::Mat::zeros(cv::Size(width, height), CV_8UC1));
   }
   do_feature_propagate_update(message);
+  write_timing(timestamp);
 }
 
 void VioManager::do_feature_propagate_update(
@@ -492,7 +512,7 @@ void VioManager::do_feature_propagate_update(
   if (state->timestamp != message.timestamp) {
     propagator->propagate_and_clone(state, message.timestamp);
   }
-  rT3 = boost::posix_time::microsec_clock::local_time();
+  lap(TIME_PROP);
 
   // If we have not reached max clones, we should just return...
   // This isn't super ideal, but it keeps the logic after this easier...
@@ -548,6 +568,7 @@ void VioManager::do_feature_propagate_update(
   // Firstly marginalize the oldest clone if needed
   StateHelper::marginalize_old_clone(state);
   StateHelper::marginalize(state);
+  lap(TIME_MARG);
 
   // Leg velocity update before the visual one (up_leg_before_visual): the
   // features are then gated against a velocity the legs already corrected.
@@ -560,7 +581,7 @@ void VioManager::do_feature_propagate_update(
       state->calculate_clone_poses_fej();
     }
   }
-  rT4 = boost::posix_time::microsec_clock::local_time();
+  lap(TIME_LEG_BEFORE);
 
   // Now, lets get all features that should be used for an update that are lost
   // in the newest frame We explicitly request features that have not been
@@ -752,6 +773,7 @@ void VioManager::do_feature_propagate_update(
     return asize < bsize;
   };
   std::sort(featsup_MSCKF.begin(), featsup_MSCKF.end(), compare_feat);
+  lap(TIME_SELECT);
   // state->xk_minus_x0_ = VecX::Zero(state->get_state_size());
 
   // Pass them to our MSCKF updater
@@ -764,7 +786,7 @@ void VioManager::do_feature_propagate_update(
                         featsup_MSCKF.end() -
                             state->options.max_msckf_in_update);
   updaterMSCKF->update(state, featsup_MSCKF);
-  rT5 = boost::posix_time::microsec_clock::local_time();
+  lap(TIME_MSCKF);
 
   // Perform SLAM delay init and update
   // NOTE: that we provide the option here to do a *sequential* update
@@ -773,13 +795,21 @@ void VioManager::do_feature_propagate_update(
   // Do the update
   updaterSLAM->update(state, feats_slam_UPDATE);
 
-  rT6 = boost::posix_time::microsec_clock::local_time();
+  lap(TIME_SLAM_UPDATE);
   updaterSLAM->delayed_init(state, feats_slam_DELAYED);
-  rT7 = boost::posix_time::microsec_clock::local_time();
+  lap(TIME_SLAM_DELAYED);
   StateHelper::initialize_slam_in_U(state);
-  rT8 = boost::posix_time::microsec_clock::local_time();
+  lap(TIME_STATE_INIT);
   StateHelper::update_llt(state);
+  // update_llt stamps rT81 after the LLT and rT82 after the back substitution
+  // (neither without measurements). The sun and leg updates below restamp
+  // them, so the split is taken here.
+  if (!state->rT81.is_special() && state->rT81 > time_lap) {
+    time_step[TIME_QR] += (state->rT81 - time_lap).total_microseconds() * 1e-6;
+    time_lap = state->rT81;
+  }
   state->clear(true);
+  lap(TIME_BACKSUB);
 
   // Sun the sun sensor update
   if (updaterSun != nullptr) {
@@ -787,11 +817,13 @@ void VioManager::do_feature_propagate_update(
                            params.sun_azimuth_deg * M_PI / 180.0,
                            params.sun_elevation_deg * M_PI / 180.0);
   }
+  lap(TIME_SUN);
 
   // Leg velocity update, on the state the visual update just produced
   if (updaterLeg != nullptr && !params.leg_before_visual) {
     updaterLeg->try_update(state, state->timestamp);
   }
+  lap(TIME_LEG);
 
   //===================================================================================
   // Update our visualization feature set, and clean up the old features
@@ -823,75 +855,17 @@ void VioManager::do_feature_propagate_update(
     trackARUCO->get_feature_database()->cleanup();
   }
 
-  rT9 = boost::posix_time::microsec_clock::local_time();
+  lap(TIME_CLEANUP);
+  timing_stage = STAGE_UPDATE;
 
   //===================================================================================
   // Debug info, and stats tracking
   //===================================================================================
 
-  // Get timing statitics information
-  double time_track = (rT2 - rT1).total_microseconds() * 1e-6;
-  double time_prop = (rT3 - rT2).total_microseconds() * 1e-6;
-  double time_marg = (rT4 - rT3).total_microseconds() * 1e-6;
-  double time_msckf = (rT5 - rT4).total_microseconds() * 1e-6;
-  double time_slam_update = (rT6 - rT5).total_microseconds() * 1e-6;
-  double time_slam_delay = (rT7 - rT6).total_microseconds() * 1e-6;
-  double time_init = (rT8 - rT7).total_microseconds() * 1e-6;
-  double time_qr = (state->rT81 - rT8).total_microseconds() * 1e-6;
-  double time_backsub = (state->rT82 - state->rT81).total_microseconds() * 1e-6;
-  double time_retri = (rT9 - state->rT82).total_microseconds() * 1e-6;
-  if (time_qr < 0) {
-    time_qr = time_backsub = 0;
-    time_retri = (rT9 - rT8).total_microseconds() * 1e-6;
-  }
-
-  double time_total = (rT9 - rT1).total_microseconds() * 1e-6;
-
-  // Timing information
-  PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for tracking\n" RESET, time_track);
-  PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for propagation\n" RESET, time_prop);
-  PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for marg (%d clones in state)\n" RESET,
-              time_marg, (int)state->clones_IMU.size());
-  PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for MSCKF update (%d feats)\n" RESET,
-              time_msckf, (int)featsup_MSCKF.size());
-  if (state->options.max_slam_features > 0) {
-    PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for SLAM update (%d feats)\n" RESET,
-                time_slam_update, (int)state->features_SLAM.size());
-    PRINT_DEBUG(BLUE
-                "[TIME]: %.4f seconds for SLAM delayed init (%d feats)\n" RESET,
-                time_slam_delay, (int)feats_slam_DELAYED.size());
-  }
-  PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for state init\n" RESET, time_init);
-  PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for QR\n" RESET, time_qr);
-  PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for back sub\n" RESET, time_backsub);
-  PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for re-tri\n" RESET, time_retri);
-
-  std::stringstream ss;
-  ss << "[TIME]: " << std::setprecision(4) << time_total
-     << " seconds for total (camera";
-  for (const auto &id : message.sensor_ids) {
-    ss << " " << id;
-  }
-  ss << ")" << std::endl;
-  PRINT_DEBUG(BLUE "%s" RESET, ss.str().c_str());
-
-  // Finally if we are saving stats to file, lets save it to file
-  if (params.record_timing_information && of_statistics.is_open()) {
-    // We want to publish in the IMU clock frame
-    // The timestamp in the state will be the last camera time
-    double t_ItoC = state->calib_dt_CAMtoIMU->value()(0);
-    double timestamp_inI = state->timestamp + t_ItoC;
-    // Append to the file
-    of_statistics << std::fixed << std::setprecision(15) << timestamp_inI << ","
-                  << std::fixed << std::setprecision(5) << time_track << ","
-                  << time_prop << "," << time_marg << "," << time_msckf << ",";
-    if (state->options.max_slam_features > 0) {
-      of_statistics << time_slam_update << "," << time_slam_delay << ",";
-    }
-    of_statistics << time_init << "," << time_qr << "," << time_backsub << ","
-                  << time_retri << "," << time_total << std::endl;
-    of_statistics.flush();
-  }
+  PRINT_DEBUG(BLUE "[TIME]: update with %d MSCKF, %d SLAM, %d delayed SLAM "
+                   "feats (%d clones in state)\n" RESET,
+              (int)featsup_MSCKF.size(), (int)state->features_SLAM.size(),
+              (int)feats_slam_DELAYED.size(), (int)state->clones_IMU.size());
 
   // Update our distance traveled
   if (timelastupdate != -1 &&
@@ -1189,4 +1163,66 @@ std::vector<Vec3> VioManager::get_features_ARUCO() {
     }
   }
   return aruco_feats;
+}
+
+void VioManager::start_timing() {
+  time_step.fill(0.0);
+  time_frame_start = boost::posix_time::microsec_clock::local_time();
+  time_lap = time_frame_start;
+  time_frame_wall = std::chrono::duration<double>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+  timing_stage = STAGE_SKIPPED;
+}
+
+void VioManager::lap(TimingStep step) {
+  auto now = boost::posix_time::microsec_clock::local_time();
+  time_step[step] += (now - time_lap).total_microseconds() * 1e-6;
+  time_lap = now;
+}
+
+void VioManager::write_timing(double timestamp) {
+  static_assert(sizeof(TIMING_COLUMNS) / sizeof(TIMING_COLUMNS[0]) ==
+                    TIME_STEPS,
+                "one timing column per TimingStep");
+  double time_total = (boost::posix_time::microsec_clock::local_time() -
+                       time_frame_start)
+                          .total_microseconds() *
+                      1e-6;
+  for (int i = 0; i < TIME_STEPS; i++) {
+    if (time_step[i] > 0) {
+      PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for %s\n" RESET, time_step[i],
+                  TIMING_COLUMNS[i]);
+    }
+  }
+  PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for total (stage %d)\n" RESET,
+              time_total, (int)timing_stage);
+
+  // We want to publish in the IMU clock frame
+  double timestamp_inI = timestamp + state->calib_dt_CAMtoIMU->value()(0);
+
+  // One line per frame, for logs that are kept but not files
+  if (params.log_timing) {
+    std::stringstream ss;
+    ss << "[TIMING]: t=" << std::fixed << std::setprecision(6) << timestamp_inI
+       << " stage=" << (int)timing_stage << std::setprecision(5)
+       << " total=" << time_total;
+    for (int i = 0; i < TIME_STEPS; i++) {
+      ss << " " << TIMING_COLUMNS[i] << "=" << time_step[i];
+    }
+    PRINT_INFO("%s\n", ss.str().c_str());
+  }
+
+  // Finally if we are saving stats to file, lets save it to file
+  if (!params.record_timing_information || !of_statistics.is_open()) {
+    return;
+  }
+  of_statistics << std::fixed << std::setprecision(15) << timestamp_inI
+                << std::setprecision(5);
+  for (double t : time_step) {
+    of_statistics << "," << t;
+  }
+  of_statistics << "," << time_total << "," << (int)timing_stage << ","
+                << std::setprecision(6) << time_frame_wall << std::endl;
+  of_statistics.flush();
 }

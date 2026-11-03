@@ -32,6 +32,7 @@
 
 #include <Eigen/StdVector>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <boost/filesystem.hpp>
 #include <fstream>
@@ -225,7 +226,56 @@ protected:
 
   // Timing statistic file and variables
   std::ofstream of_statistics;
-  boost::posix_time::ptime rT1, rT2, rT3, rT4, rT5, rT6, rT7, rT8, rT9;
+
+  /// Steps of one camera frame; the timing file has one column per step
+  enum TimingStep {
+    TIME_TRACK,
+    TIME_ZUPT,
+    TIME_INIT,
+    TIME_PROP,
+    TIME_MARG,
+    TIME_LEG_BEFORE,
+    TIME_SELECT,
+    TIME_MSCKF,
+    TIME_SLAM_UPDATE,
+    TIME_SLAM_DELAYED,
+    TIME_STATE_INIT,
+    TIME_QR,
+    TIME_BACKSUB,
+    TIME_SUN,
+    TIME_LEG,
+    TIME_CLEANUP,
+    TIME_STEPS
+  };
+
+  /// How far a camera frame got (the timing file's stage column)
+  enum TimingStage {
+    STAGE_UPDATE = 0,  // propagated and updated
+    STAGE_ZUPT = 1,    // a zero-velocity update replaced the visual one
+    STAGE_INIT = 2,    // not initialized yet
+    STAGE_SKIPPED = 3, // returned before the update (out of order, few clones)
+  };
+
+  /// Seconds spent in each step of the current frame
+  std::array<double, TIME_STEPS> time_step{};
+
+  /// Start of the current frame and of the step being timed
+  boost::posix_time::ptime time_frame_start, time_lap;
+
+  /// Wall clock at the start of the current frame [unix s]
+  double time_frame_wall = 0;
+
+  /// How far the current frame got
+  TimingStage timing_stage = STAGE_SKIPPED;
+
+  /// Start timing a new camera frame
+  void start_timing();
+
+  /// Book the time since the last lap to @p step
+  void lap(TimingStep step);
+
+  /// Print the frame's step times and append them to the timing file
+  void write_timing(double timestamp);
 
   // Track how much distance we have traveled
   double timelastupdate = -1;
