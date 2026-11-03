@@ -119,6 +119,7 @@ void VioManagerOptions::print_and_load_estimator(
     parser->parse_config("record_timing_information",
                          record_timing_information);
     parser->parse_config("record_timing_filepath", record_timing_filepath);
+    parser->parse_config("log_timing", log_timing, false);
   }
   PRINT_DEBUG("  - dt_slam_delay: %.1f\n", dt_slam_delay);
   PRINT_DEBUG("  - zero_velocity_update: %d\n", try_zupt);
@@ -162,6 +163,7 @@ void VioManagerOptions::print_and_load_estimator(
   PRINT_DEBUG("  - record timing?: %d\n", (int)record_timing_information);
   PRINT_DEBUG("  - record timing filepath: %s\n",
               record_timing_filepath.c_str());
+  PRINT_DEBUG("  - log timing?: %d\n", (int)log_timing);
 }
 
 void VioManagerOptions::print_and_load_noise(
