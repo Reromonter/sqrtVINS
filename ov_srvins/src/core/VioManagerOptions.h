@@ -258,6 +258,9 @@ struct VioManagerOptions {
   /// The path to the file we will record the timing information into
   std::string record_timing_filepath = "OV_SRVINS_timing.txt";
 
+  /// If we should print each frame's step times as a [TIMING] line (INFO)
+  bool log_timing = false;
+
   // NOISE / CHI2 ============================
 
   /// IMU noise (gyroscope and accelerometer)
