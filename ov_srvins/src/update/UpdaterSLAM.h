@@ -33,6 +33,7 @@
 #include <Eigen/Eigen>
 #include <memory>
 
+#include "UpdateRejectStats.h"
 #include "UpdaterOptions.h"
 #include "feat/FeatureInitializer.h"
 #include "feat/FeatureInitializerOptions.h"
@@ -108,7 +109,16 @@ public:
    */
   void change_anchors(std::shared_ptr<State> state);
 
+  /// Rejection counts of the last update() call (logging only)
+  const UpdateRejectStats &last_update_stats() const { return update_stats_; }
+
+  /// Rejection counts of the last delayed_init() call (logging only)
+  const UpdateRejectStats &last_init_stats() const { return init_stats_; }
+
 protected:
+  /// Filled by update() / delayed_init(), never read by them
+  UpdateRejectStats update_stats_, init_stats_;
+
   /**
    * @brief Shifts landmark anchor to new clone
    * @param state State of filter

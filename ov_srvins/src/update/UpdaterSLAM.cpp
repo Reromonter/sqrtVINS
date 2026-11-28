@@ -70,6 +70,7 @@ UpdaterSLAM::UpdaterSLAM(UpdaterOptions &options_slam,
 void UpdaterSLAM::delayed_init(
     std::shared_ptr<State> state,
     std::vector<std::shared_ptr<Feature>> &feature_vec) {
+  init_stats_.reset((int)feature_vec.size(), false);
 
   // Return if no features
   if (feature_vec.empty())
@@ -104,6 +105,7 @@ void UpdaterSLAM::delayed_init(
     // Remove if we don't have enough
     if (ct_meas < 2) {
       (*it0)->to_delete = true;
+      init_stats_.ct++;
       it0 = feature_vec.erase(it0);
     } else {
       it0++;
@@ -161,6 +163,7 @@ void UpdaterSLAM::delayed_init(
     // Remove the feature if not a success
     if (!success_tri || !success_refine) {
       (*it1)->to_delete = true;
+      init_stats_.tri++;
       it1 = feature_vec.erase(it1);
       continue;
     }
@@ -209,6 +212,7 @@ void UpdaterSLAM::delayed_init(
     bool get_jacobian_success = UpdaterHelper::get_feature_jacobian_full(
         state, feat, H_f, H_x, res, Hx_order);
     if (!get_jacobian_success) {
+      init_stats_.jac++;
       it2 = feature_vec.erase(it2);
       continue;
     }
@@ -250,10 +254,12 @@ void UpdaterSLAM::delayed_init(
       it2++;
     } else {
       (*it2)->to_delete = true;
+      init_stats_.chi2++;
       it2 = feature_vec.erase(it2);
     }
   }
   rT3 = boost::posix_time::microsec_clock::local_time();
+  init_stats_.used = (int)feature_vec.size();
 
   // Debug print timing information
   if (!feature_vec.empty()) {
@@ -340,6 +346,7 @@ void UpdaterSLAM::delayed_init_from_MSCKF(
 
 void UpdaterSLAM::update(std::shared_ptr<State> state,
                          std::vector<std::shared_ptr<Feature>> &feature_vec) {
+  update_stats_.reset((int)feature_vec.size(), false);
 
   // Return if no features
   if (feature_vec.empty())
@@ -378,6 +385,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
     // Remove if we don't have enough
     if (ct_meas < 1) {
       (*it0)->to_delete = true;
+      update_stats_.ct++;
       it0 = feature_vec.erase(it0);
     } else {
       it0++;
@@ -440,6 +448,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
     bool get_jacobian_success = UpdaterHelper::get_feature_jacobian_full(
         state, feat, H_f, H_x, res, Hx_order);
     if (!get_jacobian_success) {
+      update_stats_.jac++;
       it2 = feature_vec.erase(it2);
       continue;
     }
@@ -499,6 +508,8 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
         ((int)feat.featid < state->options.max_aruco_features)
             ? options_aruco_.chi2_multipler
             : options_slam_.chi2_multipler;
+    update_stats_.ratios.push_back((double)chi2 /
+                                   ((double)chi2_multipler * chi2_check));
     if (chi2 > chi2_multipler * chi2_check) {
       if ((int)feat.featid < state->options.max_aruco_features) {
         PRINT_WARNING(YELLOW "[SLAM-UP]: rejecting aruco tag %d for chi2 "
@@ -508,6 +519,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
         landmark->update_fail_count++;
       }
       (*it2)->to_delete = true;
+      update_stats_.chi2++;
       it2 = feature_vec.erase(it2);
       max_meas_size -= 2 * (*it2)->uvs.size();
       continue;
@@ -536,6 +548,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
   for (size_t f = 0; f < feature_vec.size(); f++) {
     feature_vec[f]->to_delete = true;
   }
+  update_stats_.used = (int)feature_vec.size();
 
   rT3 = boost::posix_time::microsec_clock::local_time();
 

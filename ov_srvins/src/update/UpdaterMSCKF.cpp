@@ -70,6 +70,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state,
                           std::vector<std::shared_ptr<Feature>> &feature_vec,
                           bool is_iterative, bool require_HUT) {
   Timer t, t1, t2, t3, t4;
+  stats_.reset((int)feature_vec.size(), is_iterative);
 
   // Return if no features
   if (feature_vec.empty())
@@ -115,6 +116,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state,
     // Remove if we don't have enough
     if (ct_meas < 2) {
       (*it0)->to_delete = true;
+      stats_.ct++;
       it0 = feature_vec.erase(it0);
     } else {
       it0++;
@@ -172,6 +174,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state,
     // Remove the feature if not a success
     if (!success_tri || !success_refine) {
       (*it1)->to_delete = true;
+      stats_.tri++;
       it1 = feature_vec.erase(it1);
       continue;
     }
@@ -232,6 +235,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state,
     // *screw-up features*
     if (!get_jacobian_success) {
       state->erase_feat((*it2)->featid);
+      stats_.jac++;
       it2 = feature_vec.erase(it2);
       continue;
     }
@@ -244,6 +248,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state,
       for (int i = 0; i < res.rows(); i += 2) {
         if (res.middleRows<2>(i).norm() > state->init_options.init_max_reproj) {
           (*it2)->to_delete = true;
+          stats_.reproj++;
           it2 = feature_vec.erase(it2);
           is_bad = true;
           break;
@@ -314,8 +319,11 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state,
         }
 
         // Check if we should delete or not
+        stats_.ratios.push_back((double)chi2 /
+                                ((double)options_.chi2_multipler * chi2_check));
         if (chi2 > options_.chi2_multipler * chi2_check && do_clean) {
           (*it2)->to_delete = true;
+          stats_.chi2++;
           it2 = feature_vec.erase(it2);
           continue;
         }
@@ -380,6 +388,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state,
   for (size_t f = 0; f < feature_vec.size(); f++) {
     feature_vec[f]->to_delete = true;
   }
+  stats_.used = (int)feature_vec.size();
 }
 
 void UpdaterMSCKF::update_features(std::shared_ptr<State> state) {

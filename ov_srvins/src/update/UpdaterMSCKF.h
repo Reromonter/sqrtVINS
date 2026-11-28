@@ -37,6 +37,7 @@
 #include "feat/FeatureInitializerOptions.h"
 #include "state/State.h"
 
+#include "UpdateRejectStats.h"
 #include "UpdaterOptions.h"
 
 namespace ov_srvins {
@@ -86,7 +87,13 @@ public:
    */
   void update_features(std::shared_ptr<State> state);
 
+  /// Rejection counts of the last update() call (logging only)
+  const UpdateRejectStats &last_stats() const { return stats_; }
+
 protected:
+  /// Filled by update(), never read by it
+  UpdateRejectStats stats_;
+
   /// Options used during update
   UpdaterOptions options_;
 

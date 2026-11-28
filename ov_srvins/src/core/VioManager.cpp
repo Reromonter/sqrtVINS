@@ -754,6 +754,10 @@ void VioManager::do_feature_propagate_update(
   // tracks) for this update NOTE: this should only really be used if you want
   // to track a lot of features, or have limited computational resources
   state->setup_matrix_buffer();
+  // [REJ] logging only: pool size before the max_msckf_in_update cut, and the
+  // velocity before any of this frame's visual updates
+  const int rej_msckf_pool = (int)featsup_MSCKF.size();
+  const double rej_v_pre = state->imu->vel().norm();
   if ((int)featsup_MSCKF.size() > state->options.max_msckf_in_update)
     featsup_MSCKF.erase(featsup_MSCKF.begin(),
                         featsup_MSCKF.end() -
@@ -775,6 +779,27 @@ void VioManager::do_feature_propagate_update(
   rT8 = boost::posix_time::microsec_clock::local_time();
   StateHelper::update_llt(state);
   state->clear(true);
+
+  // [REJ] one line per visual update: where each candidate feature was dropped.
+  // The updaters only store factors; the state moves in update_llt(), so the
+  // velocity is read here, after it and before the sun / leg updates.
+  {
+    const double rej_v_post = state->imu->vel().norm();
+    const UpdateRejectStats &m = updaterMSCKF->last_stats();
+    const UpdateRejectStats &su = updaterSLAM->last_update_stats();
+    const UpdateRejectStats &si = updaterSLAM->last_init_stats();
+    PRINT_INFO("[REJ]: t=%.4f iter=%d v_pre=%.3f v_post=%.3f | msckf cand=%d "
+               "ct=%d tri=%d jac=%d reproj=%d chi2=%d used=%d r_max=%.2f "
+               "r_med=%.2f | slam_up cand=%d ct=%d jac=%d chi2=%d used=%d "
+               "r_max=%.2f r_med=%.2f | slam_init cand=%d ct=%d tri=%d jac=%d "
+               "chi2=%d used=%d | msckf_pool=%d n_slam=%d\n",
+               state->timestamp, (int)m.iterative, rej_v_pre, rej_v_post,
+               m.cand, m.ct, m.tri, m.jac, m.reproj, m.chi2, m.used,
+               m.ratio_max(), m.ratio_median(), su.cand, su.ct, su.jac,
+               su.chi2, su.used, su.ratio_max(), su.ratio_median(), si.cand,
+               si.ct, si.tri, si.jac, si.chi2, si.used, rej_msckf_pool,
+               (int)state->features_SLAM.size());
+  }
 
   // Sun the sun sensor update
   if (updaterSun != nullptr) {
